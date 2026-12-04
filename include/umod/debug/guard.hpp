@@ -111,10 +111,10 @@ namespace umod::debug::guard
         }
     }
 
-    // Signal number of the last fault caught on the calling thread (0 if none).
+    // Signal number of the last fault caught on the calling thread (0 if none, -1 for a C++/managed exception).
     inline int lastSignal() { return detail::tlLastSignal; }
 
-    // Runs fn(). Returns false if it was aborted by a hardware fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE).
+    // Runs fn(). Returns false if it was aborted by a hardware fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) or an exception.
     template <typename F>
     inline bool run(F &&fn)
     {
@@ -131,7 +131,16 @@ namespace umod::debug::guard
         {
             detail::tlJump = &jump;
             std::atomic_signal_fence(std::memory_order_seq_cst);
-            fn();
+            try
+            {
+                fn();
+            }
+            catch (...) // e.g. a managed exception raised by the engine ("Input System only" projects, ...)
+            {
+                detail::tlJump = nullptr;
+                detail::tlLastSignal = -1;
+                return false;
+            }
             std::atomic_signal_fence(std::memory_order_seq_cst);
             detail::tlJump = nullptr;
             return true;
