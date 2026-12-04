@@ -306,7 +306,7 @@ class UnityResolve final {
         //   Unity 6   : `static void Transform::get_position_Injected(IntPtr _unity_self,
         //                                                             out Vector3 ret)`     (static, NATIVE pointer)
         //
-        // With IL2CPP the MethodInfo's function pointer is the raw native icall, so passing the managed
+        // With IL2CPP (and Mono) the method's function pointer is the raw native icall, so passing the managed
         // object (what old Unity expects) makes libunity dereference garbage -> SIGSEGV.
         // The native pointer is UnityEngine.Object::m_CachedPtr, i.e. the first field after the object header.
         static constexpr std::size_t kCachedPtrOffset = 2 * sizeof(void *);
@@ -316,7 +316,7 @@ class UnityResolve final {
             if (nativeSelf_ >= 0)
                 return nativeSelf_ != 0;
             bool result = false;
-            if (mode_ == Mode::Il2Cpp && static_function && !args.empty() && args[0]) {
+            if (static_function && !args.empty() && args[0]) {
                 const auto &argName = args[0]->name;
                 const auto *argType = args[0]->pType;
                 const bool isIntPtr = argType && (argType->name == "System.IntPtr" || argType->name == "IntPtr");
@@ -738,6 +738,23 @@ class UnityResolve final {
         for (const auto pAssembly : assembly)
             if (pAssembly->name == strAssembly)
                 return pAssembly;
+
+        // Compatibility with other Unity versions:
+        //  * names with / without the ".dll" suffix (differs between runtimes / versions)
+        //  * Unity before 2017.2 has ONE "UnityEngine.dll" instead of UnityEngine.CoreModule.dll,
+        //    UnityEngine.PhysicsModule.dll, UnityEngine.InputLegacyModule.dll, ...
+        const auto stem = [](const std::string &name) {
+            return name.size() > 4 && name.compare(name.size() - 4, 4, ".dll") == 0 ? name.substr(0, name.size() - 4) : name;
+        };
+        const auto wanted = stem(strAssembly);
+        for (const auto pAssembly : assembly)
+            if (stem(pAssembly->name) == wanted)
+                return pAssembly;
+        if (wanted.rfind("UnityEngine.", 0) == 0 && wanted.size() > 6 && wanted.compare(wanted.size() - 6, 6, "Module") == 0) {
+            for (const auto pAssembly : assembly)
+                if (stem(pAssembly->name) == "UnityEngine")
+                    return pAssembly;
+        }
         return nullptr;
     }
 
@@ -2488,23 +2505,49 @@ class UnityResolve final {
 
         struct Transform : Component {
             auto GetPosition() -> Vector3 {
-                static Method *method;
+                // Newer Unity: get_position_Injected(out Vector3) (Unity 6: static + native self, see Method::Invoke).
+                // Older Unity (before the *_Injected bindings): plain `Vector3 get_position()`.
+                static Method *injected;
+                static Method *plain;
+                static bool resolved;
 
-                if (!method)
-                    method = Get("UnityEngine.CoreModule.dll")->Get("Transform")->Get<Method>("get_position_Injected");
+                if (!resolved) {
+                    const auto assembly = Get("UnityEngine.CoreModule.dll");
+                    const auto klass = assembly ? assembly->Get("Transform") : nullptr;
+                    if (klass) {
+                        injected = klass->Get<Method>("get_position_Injected");
+                        if (!injected)
+                            plain = klass->Get<Method>("get_position");
+                    }
+                    resolved = true;
+                }
                 Vector3 vec3{};
-                if (method)
-                    method->Invoke<void>(this, &vec3);
+                if (injected)
+                    injected->Invoke<void>(this, &vec3);
+                else if (plain)
+                    return plain->Invoke<Vector3>(this);
                 return vec3;
             }
 
             auto SetPosition(const Vector3 &position) -> void {
-                static Method *method;
+                static Method *injected;
+                static Method *plain;
+                static bool resolved;
 
-                if (!method)
-                    method = Get("UnityEngine.CoreModule.dll")->Get("Transform")->Get<Method>("set_position_Injected");
-                if (method)
-                    method->Invoke<void>(this, &position);
+                if (!resolved) {
+                    const auto assembly = Get("UnityEngine.CoreModule.dll");
+                    const auto klass = assembly ? assembly->Get("Transform") : nullptr;
+                    if (klass) {
+                        injected = klass->Get<Method>("set_position_Injected");
+                        if (!injected)
+                            plain = klass->Get<Method>("set_position");
+                    }
+                    resolved = true;
+                }
+                if (injected)
+                    injected->Invoke<void>(this, &position);
+                else if (plain)
+                    plain->Invoke<void>(this, position);
             }
 
             auto GetRight() -> Vector3 {
