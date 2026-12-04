@@ -18,21 +18,28 @@ namespace freecam
         {
             return static_cast<Camera *>(UnityObject::Instantiate(origCamera));
         }
-        static auto createDepthCamera()
+        static auto createDepthCamera() -> Camera *
         {
             const auto go = GameObject::Create(kFreeCameraName);
+            if (!go) return nullptr;
             const auto camera = go->AddComponent<Camera *>(Camera::GetUClass());
+            if (!camera) return nullptr;
             camera->SetDepth(999);
             return camera;
         }
-        static auto createMainCamera()
+        static auto createMainCamera() -> Camera *
         {
             const auto go = GameObject::Create(kFreeCameraName);
+            if (!go) return nullptr;
             go->SetTag("MainCamera");
             return go->AddComponent<Camera *>(Camera::GetUClass());
         }
 
-        static Transform *createAnchor() { return GameObject::Create(kFreeArchorName)->GetTransform(); }
+        static Transform *createAnchor()
+        {
+            const auto go = GameObject::Create(kFreeArchorName);
+            return go ? go->GetTransform() : nullptr;
+        }
     }
 
     auto FreeCamera::createCamera(Mode mode) -> Camera *
@@ -46,7 +53,7 @@ namespace freecam
         [[unlikely]] return nullptr;
     }
 
-    auto FreeCamera::enable() -> void
+    auto FreeCamera::enable() -> bool
     {
 
         logger::info("Start freecam");
@@ -56,17 +63,42 @@ namespace freecam
 
         // Setup free camera
         anchorTrans_ = createAnchor();
+        if (!anchorTrans_)
+        {
+            logger::error("Freecam: could not create the anchor object in this game");
+            disable();
+            return false;
+        }
         GameObject::DontDestroyOnLoad(anchorTrans_);
 
         freeCam_ = createCamera(user_config::freecam::Mode);
+        if (!freeCam_)
+        {
+            logger::error("Freecam: could not create the camera (mode {}). Try another camera mode in the WebUI.",
+                          static_cast<int>(user_config::freecam::Mode));
+            disable();
+            return false;
+        }
+        const auto freeTrans = static_cast<Transform *>(freeCam_->GetTransform());
+        if (!freeTrans)
+        {
+            logger::error("Freecam: the new camera has no transform");
+            disable();
+            return false;
+        }
+
         cameraHelper_ = std::make_unique<CameraHelper>(*freeCam_);
         GameObject::DontDestroyOnLoad(freeCam_->GetGameObject());
-        static_cast<Transform *>(freeCam_->GetTransform())->SetParent(anchorTrans_);
+        freeTrans->SetParent(anchorTrans_);
 
         anchorTransHelper_ = std::make_unique<TransformHelper>(anchorTrans_);
-        freeTransHelper_ = std::make_unique<TransformHelper>(static_cast<Transform *>(freeCam_->GetTransform()));
+        freeTransHelper_ = std::make_unique<TransformHelper>(freeTrans);
 
-        if (origCamera_) anchorTransHelper_->copyState(*static_cast<Transform *>(origCamera_->GetTransform()));
+        if (origCamera_)
+        {
+            if (const auto origTrans = static_cast<Transform *>(origCamera_->GetTransform()))
+                anchorTransHelper_->copyState(*origTrans);
+        }
         freeTransHelper_->setLocalPosition({0, 0, 0});
         freeTransHelper_->setLocalRotation({0, 0, 0, 1});
         freeTransHelper_->setLocalScale({1, 1, 1});
@@ -75,36 +107,38 @@ namespace freecam
 #ifndef __ANDROID__
         CursorUtils::backup();
 #endif
+        enabled = true;
+        return true;
     }
 
     auto FreeCamera::disable() -> void
     {
         logger::info("End freecam");
-        if (const auto freeGO = freeCam_->GetGameObject(); freeGO && !freeGO->IsDestoryed())
+        // Everything below may legitimately be null (e.g. enable() failed half way, or the game destroyed the objects).
+        if (freeCam_)
         {
-            GameObject::Destroy(freeGO);
+            const auto freeGO = freeCam_->GetGameObject();
+            if (freeGO && !freeGO->IsDestoryed()) GameObject::Destroy(freeGO);
+            freeCam_ = nullptr;
         }
-        if (const auto anchorGO = static_cast<GameObject *>(anchorTrans_->GetGameObject());
-            anchorGO && !anchorGO->IsDestoryed())
+        if (anchorTrans_)
         {
-            GameObject::Destroy(anchorGO);
+            const auto anchorGO = static_cast<GameObject *>(anchorTrans_->GetGameObject());
+            if (anchorGO && !anchorGO->IsDestoryed()) GameObject::Destroy(anchorGO);
+            anchorTrans_ = nullptr;
         }
-        if (const auto origGO = origCamera_->GetGameObject(); origGO && !origGO->IsDestoryed())
+        cameraHelper_.reset();
+        freeTransHelper_.reset();
+        anchorTransHelper_.reset();
+
+        if (origCamera_)
         {
-            // if (FreeCamera::IsCurrentFreeCamera())
-            // {
-            // if (origParent && !origParent->IsDestoryed())
-            //     origGObject->GetTransform()->SetParent(origParent->GetTransform());
-            if (user_config::freecam::DisableOrigCam) origGO->SetActive(true);
-            // if (Mode == Mode::MainCamera)
-            // {
-            // origGObject->SetTag("MainCamera");
-            // const auto originTransform = origCamera->GetTransform();
-            // originTransform->SetPosition(origPosition);
-            // originTransform->SetRotation(origRotation);
-            // }
-            // }
+            if (const auto origGO = origCamera_->GetGameObject(); origGO && !origGO->IsDestoryed())
+            {
+                if (user_config::freecam::DisableOrigCam) origGO->SetActive(true);
+            }
         }
+        enabled = false;
 #ifndef __ANDROID__
         CursorUtils::resume();
 #endif
@@ -147,12 +181,20 @@ namespace freecam
         } while (0);
 
         const auto origTransform = origCamera_->GetTransform();
+        if (!origTransform)
+        {
+            origCamera_ = nullptr;
+            return;
+        }
         // if (const auto parent = origTransform->GetParent())
         //     origParent = static_cast<UTYPE::GameObject *>(parent->GetGameObject());
         origPosition_ = origTransform->GetPosition();
         origRotation_ = origTransform->GetRotation();
         // if (Mode == Mode::MainCamera) origGObject->SetTag("Untagged");
-        if (user_config::freecam::DisableOrigCam) origCamera_->GetGameObject()->SetActive(false);
+        if (user_config::freecam::DisableOrigCam)
+        {
+            if (const auto origGO = origCamera_->GetGameObject()) origGO->SetActive(false);
+        }
     }
 
     // // TODO: merge enable/resume, disable/suspend
