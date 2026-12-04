@@ -113,3 +113,4 @@ This is normal; please try again. If it still doesn't work, please submit an iss
 Try changing the loop mode to `Mock`. This mode reduces key sensitivity but provides better compatibility.
 
 [^1]:For some modified/hardened engines, this need to be injected at the time of game startup. 
+x
