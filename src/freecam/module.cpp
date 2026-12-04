@@ -2,6 +2,7 @@
 #include "freecam/freecam.hpp"
 
 #include "umod/core.hpp"
+#include "umod/debug/guard.hpp"
 #include "umod/debug/logger.hpp"
 #include "umod/runtime/helper/input.hpp"
 #include "umod/utype/unity_engine/time.hpp"
@@ -25,9 +26,14 @@ namespace freecam
     {
         static umod::core::player_loop::Handle playerLoop{};
         static std::optional<FreeCamera> freeCam{};
+
+        // A fault inside the engine while the mod was running (unsupported game/Unity version). We survive it, but
+        // after a few of them the mod stops touching the engine for the rest of the process.
+        constexpr int kMaxFaults = 3;
+        static int faultCount = 0;
     }
 
-    static void run()
+    static void runImpl()
     {
         // if (freeCam && !helper::isCurrentFreeCamera())
         // {
@@ -72,12 +78,30 @@ namespace freecam
             else
             {
                 freeCam = FreeCamera::create(user_config::freecam::Mode);
-                freeCam->enable();
+                if (!freeCam->enable()) // enable() already cleaned up after itself
+                {
+                    logger::error("Freecam could not start in this game; see messages above");
+                    freeCam = std::nullopt;
+                }
             }
             return;
         }
 
         if (freeCam) freeCam->update();
+    }
+
+    static void run()
+    {
+        if (faultCount >= kMaxFaults) return;
+
+        if (umod::debug::guard::run(runImpl)) return;
+
+        ++faultCount;
+        logger::error("Freecam: engine call crashed (signal {}), fault {}/{}. The mod was stopped to keep the game alive.",
+                      umod::debug::guard::lastSignal(), faultCount, kMaxFaults);
+        // Do not call into the engine to clean up (it just faulted); drop our bookkeeping only.
+        freeCam = std::nullopt;
+        if (faultCount >= kMaxFaults) logger::error("Freecam disabled for the rest of this session");
     }
 
     void load() { playerLoop = umod::core::player_loop::attach(run); }
