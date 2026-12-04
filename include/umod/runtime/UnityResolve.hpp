@@ -300,13 +300,64 @@ class UnityResolve final {
         std::vector<Arg *> args;
 
       public:
+        // Unity 2023.1+ / Unity 6 changed how engine icalls receive `this`:
+        //
+        //   old Unity : `void Transform::get_position_Injected(out Vector3 ret)`            (instance, managed `this`)
+        //   Unity 6   : `static void Transform::get_position_Injected(IntPtr _unity_self,
+        //                                                             out Vector3 ret)`     (static, NATIVE pointer)
+        //
+        // With IL2CPP the MethodInfo's function pointer is the raw native icall, so passing the managed
+        // object (what old Unity expects) makes libunity dereference garbage -> SIGSEGV.
+        // The native pointer is UnityEngine.Object::m_CachedPtr, i.e. the first field after the object header.
+        static constexpr std::size_t kCachedPtrOffset = 2 * sizeof(void *);
+
+        // True when this method takes the native object pointer (`IntPtr _unity_self`) as first parameter.
+        [[nodiscard]] auto TakesNativeSelf() -> bool {
+            if (nativeSelf_ >= 0)
+                return nativeSelf_ != 0;
+            bool result = false;
+            if (mode_ == Mode::Il2Cpp && static_function && !args.empty() && args[0]) {
+                const auto &argName = args[0]->name;
+                const auto *argType = args[0]->pType;
+                const bool isIntPtr = argType && (argType->name == "System.IntPtr" || argType->name == "IntPtr");
+                const bool injected = name.size() > 9 && name.compare(name.size() - 9, 9, "_Injected") == 0;
+                result = argName == "_unity_self" || (isIntPtr && injected);
+            }
+            nativeSelf_ = result ? 1 : 0;
+            return result;
+        }
+
         template <typename Return, typename... Args>
         auto Invoke(Args... args) -> Return {
             Compile();
-            if (function)
-                return reinterpret_cast<Return(UNITY_CALLING_CONVENTION *)(Args...)>(function)(args...);
-            return Return();
+            if (!function)
+                return Return();
+            if constexpr (sizeof...(Args) > 0) {
+                if (TakesNativeSelf())
+                    return InvokeNativeSelf<Return>(args...);
+            }
+            return reinterpret_cast<Return(UNITY_CALLING_CONVENTION *)(Args...)>(function)(args...);
         }
+
+      private:
+        std::int8_t nativeSelf_{-1}; // -1 = not evaluated yet
+
+        // Replaces the managed first argument by its m_CachedPtr. A destroyed/invalid object yields Return().
+        template <typename Return, typename First, typename... Rest>
+        auto InvokeNativeSelf(First first, Rest... rest) -> Return {
+            if constexpr (std::is_pointer_v<First>) {
+                void *native = nullptr;
+                if (first)
+                    native = *reinterpret_cast<void *const *>(reinterpret_cast<std::uintptr_t>(first) + kCachedPtrOffset);
+                if (!native)
+                    return Return();
+                return reinterpret_cast<Return(UNITY_CALLING_CONVENTION *)(void *, Rest...)>(function)(native, rest...);
+            } else {
+                return reinterpret_cast<Return(UNITY_CALLING_CONVENTION *)(First, Rest...)>(function)(first, rest...);
+            }
+        }
+
+      public:
 
         auto Compile() -> void {
             if (address && !function && mode_ == Mode::Mono)
@@ -2441,8 +2492,9 @@ class UnityResolve final {
 
                 if (!method)
                     method = Get("UnityEngine.CoreModule.dll")->Get("Transform")->Get<Method>("get_position_Injected");
-                const Vector3 vec3{};
-                method->Invoke<void>(this, &vec3);
+                Vector3 vec3{};
+                if (method)
+                    method->Invoke<void>(this, &vec3);
                 return vec3;
             }
 
@@ -2451,7 +2503,8 @@ class UnityResolve final {
 
                 if (!method)
                     method = Get("UnityEngine.CoreModule.dll")->Get("Transform")->Get<Method>("set_position_Injected");
-                return method->Invoke<void>(this, &position);
+                if (method)
+                    method->Invoke<void>(this, &position);
             }
 
             auto GetRight() -> Vector3 {
@@ -2864,8 +2917,9 @@ class UnityResolve final {
                 static Method *method;
                 if (!method)
                     method = Get("UnityEngine.CoreModule.dll")->Get("GameObject")->Get<Method>("AddComponent", {"System.Type"});
+                if (!method || !ty)
+                    return T();
                 return method->Invoke<T>(this, ty->GetType());
-
             }
             auto SetTag(const String *const  name) -> void {
                 static Method *method;
