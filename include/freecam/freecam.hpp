@@ -36,7 +36,8 @@ namespace freecam
         Mode mode;
 
     public:
-        auto enable() -> void;
+        // Returns false (and leaves nothing behind) if the camera could not be set up in this game.
+        auto enable() -> bool;
         auto disable() -> void;
         auto update() -> void;
 
